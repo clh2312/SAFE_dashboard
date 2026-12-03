@@ -28,8 +28,8 @@ def _coverage_scale(lo=COVERAGE_RANGE[0], hi=COVERAGE_RANGE[1]):
     """Banded colour scale: below 90% reds, 90-95% yellows, 95-100% greens (deeper green nearer 100%)."""
     pos = lambda v: round((v - lo) / (hi - lo), 4)
     return [
-        [0.0, "#7F0000"], [pos(0.90), "#F4978E"],        # reds: darkest at the low end
-        [pos(0.90), "#E6A800"], [pos(0.95), "#FFF59D"],  # yellows: golden at 90% to pale yellow at 95%
+        [0.0, "#7F0000"], [pos(0.67), "#F4978E"],        # reds: darkest at the low end
+        [pos(0.90), "#E6A800"], [pos(0.9), "#FFF59D"],  # yellows: golden at 90% to pale yellow at 95%
         [pos(0.95), "#C8E6A0"], [1.0, "#00662E"],        # greens: light at 95% to deep green at 100%
     ]
 
