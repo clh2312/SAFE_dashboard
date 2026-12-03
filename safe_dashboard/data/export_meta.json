@@ -1,0 +1,12 @@
+{
+  "generated_utc": "2026-12-03T17:18:26",
+  "latest_year": 2026,
+  "latest_month": 9,
+  "run_window": "2026-06-01 to 2026-11-30",
+  "charity_months": [
+    "2026-07",
+    "2026-08",
+    "2026-09"
+  ],
+  "notes": "pre_charity_coverage = (income + SNAP + school meals) / meals needed. Charitable meals are the aggregate of all organizations."
+}
