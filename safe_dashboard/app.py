@@ -308,12 +308,29 @@ with tab1:
 
 with tab2:
     latest_date = nb["date"].max()
-    view = st.radio("Map level", ["Neighborhoods", "Census tracts"], horizontal=True, key="cov_view")
+    c_lvl, c_basis = st.columns(2)
+    with c_lvl:
+        view = st.radio("Map level", ["Neighborhoods", "Census tracts"], horizontal=True, key="cov_view")
+    with c_basis:
+        basis = st.radio("Coverage shown", ["Pre-charity", "Post-charity"], horizontal=True, key="cov_basis",
+                         help="Post-charity adds the meals made available by charitable organizations (all organizations combined) to the pre-charity coverage.")
+    post = basis == "Post-charity"
+    cov_label = "Post-Charity Coverage" if post else "Pre-Charity Coverage"
+    if post:
+        st.caption("Post-charity coverage = (income + SNAP + school meals + charitable meals from all organizations) ÷ meals needed. "
+                   "It can exceed 100% where charitable meals are made available in a neighborhood; the colour scale tops out at 100%.")
 
     if view == "Neighborhoods":
-        st.subheader(f"Pre-Charity Coverage by Neighborhood – {latest_date.strftime('%B %Y')}")
+        st.subheader(f"{cov_label} by Neighborhood – {latest_date.strftime('%B %Y')}")
 
-        df_latest = nb[nb["date"] == latest_date][["SNA_NAME", "pre_charity_coverage"]].copy()
+        df_latest = nb[nb["date"] == latest_date][["SNA_NAME", "pre_charity_coverage", "charity_pct", "charity_data_available"]].copy()
+        if post:
+            # months without complete charitable data are left blank rather than treated as zero
+            df_latest["cov"] = (df_latest["pre_charity_coverage"] + df_latest["charity_pct"]).where(df_latest["charity_data_available"])
+            if df_latest["cov"].isna().all():
+                st.info("Charitable-meal data is not available for this month, so post-charity coverage cannot be shown.")
+        else:
+            df_latest["cov"] = df_latest["pre_charity_coverage"]
 
         # Detect the neighborhood name field from the GeoJSON properties
         sample_props = geojson["features"][0]["properties"] if geojson["features"] else {}
@@ -336,16 +353,16 @@ with tab2:
                 geojson=geojson,
                 locations="_id",
                 featureidkey="id",
-                color="pre_charity_coverage",
+                color="cov",
                 hover_name=sna_col,
-                hover_data={"pre_charity_coverage": ":.1%", "_id": False},
+                hover_data={"cov": ":.1%", "pre_charity_coverage": ":.1%", "_id": False},
                 color_continuous_scale=COVERAGE_SCALE,
                 range_color=COVERAGE_RANGE,
                 map_style="carto-positron",
                 zoom=10.5,
                 center={"lat": 39.1031, "lon": -84.512},
                 opacity=0.75,
-                labels={"pre_charity_coverage": "Pre-Charity Coverage"},
+                labels={"cov": cov_label, "pre_charity_coverage": "Pre-Charity Coverage"},
             )
             fig_map.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=650)
             st.plotly_chart(fig_map, width="stretch")
@@ -357,6 +374,9 @@ with tab2:
         gj_oh = load_tract_geometry("39")
         if tracts is None or ctr is None or gj_oh is None:
             st.info("Census-tract data is not loaded yet (needs data/tracts_latest.csv.gz, data/city_tracts.csv and data/geo/tracts/39.geojson.gz).")
+        elif post:
+            st.info("Post-charity coverage is available at the neighborhood level only. Charitable meals are not published by census tract, "
+                    "because a tract can contain a single organization. Switch the map level to Neighborhoods, or choose Pre-charity.")
         else:
             ids = ctr[(ctr["place_geoid"] == CINCINNATI_PLACE) & (ctr["share"] >= 0.5)]["tract_geoid"]
             td = tracts[tracts["tract_geoid"].isin(ids)].dropna(subset=["pre_charity_coverage"]).copy()
