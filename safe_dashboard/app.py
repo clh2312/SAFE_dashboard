@@ -22,6 +22,19 @@ st.title("SAFE: Food Security Dashboard")
 
 CINCINNATI_PLACE = "3915000"          # City of Cincinnati (place geoid)
 COVERAGE_RANGE = [0.5, 1.0]           # colour scale for pre-charity coverage (same as the original map)
+
+
+def _coverage_scale(lo=COVERAGE_RANGE[0], hi=COVERAGE_RANGE[1]):
+    """Banded colour scale: below 90% reds, 90-95% yellows, 95-100% greens (deeper green nearer 100%)."""
+    pos = lambda v: round((v - lo) / (hi - lo), 4)
+    return [
+        [0.0, "#7F0000"], [pos(0.90), "#F4978E"],        # reds: darkest at the low end
+        [pos(0.90), "#E6A800"], [pos(0.95), "#FFF59D"],  # yellows: golden at 90% to pale yellow at 95%
+        [pos(0.95), "#C8E6A0"], [1.0, "#00662E"],        # greens: light at 95% to deep green at 100%
+    ]
+
+
+COVERAGE_SCALE = _coverage_scale()
 # Charitable contributions are shown only as the combined total of all organizations. Any column naming a provider or
 # agency is refused, so individual organizations can never be exposed by a data file or by the export button.
 FORBIDDEN_WORDS = ("freestore", "lasoupe", "la_soupe", "lastmile", "last_mile", "provider", "agency", "organization")
@@ -186,14 +199,16 @@ with tab1:
     with col_btn:
         st.markdown("&nbsp;", unsafe_allow_html=True)
         # Export: charitable contributions appear only as the combined total of all organizations
-        export_df = nb.drop(columns=["date", "month_year", "meal_gap", "gap_meals"], errors="ignore").rename(
+        # The provider-name guard runs on the underlying columns BEFORE the aggregate columns are renamed
+        # (the friendly names contain the word "organizations", which the guard would otherwise remove).
+        export_df = nb.drop(columns=["date", "month_year", "meal_gap", "gap_meals"], errors="ignore")
+        export_df = export_df.drop(columns=_blocked_columns(export_df), errors="ignore").rename(
             columns={
                 "charity_meals": "charitable_meals_all_organizations",
                 "charity_pct": "charitable_pct_all_organizations",
                 "charity_data_available": "charitable_data_available",
             }
         )
-        export_df = export_df.drop(columns=_blocked_columns(export_df), errors="ignore")
         st.download_button(
             label="⬇️ Export Full Dataset",
             data=export_df.to_csv(index=False).encode("utf-8"),
@@ -324,7 +339,7 @@ with tab2:
                 color="pre_charity_coverage",
                 hover_name=sna_col,
                 hover_data={"pre_charity_coverage": ":.1%", "_id": False},
-                color_continuous_scale="RdYlGn",
+                color_continuous_scale=COVERAGE_SCALE,
                 range_color=COVERAGE_RANGE,
                 map_style="carto-positron",
                 zoom=10.5,
@@ -358,7 +373,7 @@ with tab2:
                 color="pre_charity_coverage",
                 hover_name="tract_geoid",
                 hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
-                color_continuous_scale="RdYlGn",
+                color_continuous_scale=COVERAGE_SCALE,
                 range_color=COVERAGE_RANGE,
                 map_style="carto-positron",
                 zoom=10.5,
@@ -478,14 +493,22 @@ with tab_nat:
 
         # ── LEVEL 1: nation ──────────────────────────────────────────────────
         if state_fips is None:
+            show_nat = st.radio("Show", ["Cities (top 100)", "Metro areas"], horizontal=True, key="nat_show")
+            by_city = show_nat.startswith("Cities")
+            if by_city:
+                pts, label_col, key_col = cm, "city", "place_geoid"
+            else:
+                pts, label_col, key_col = mm, "msa_name", "cbsa_code"
+                # a metro area can span several states: open it under the state holding most of its population
+                lead = nat["msa_states"].sort_values("population", ascending=False).drop_duplicates("cbsa_code").set_index("cbsa_code")["state_fips"]
             left, right = st.columns([2, 1])
             with left:
-                cmap = cm.dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
+                cmap = pts.dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
                 smap = sm.dropna(subset=["pre_charity_coverage"]).reset_index(drop=True)
                 fig = go.Figure()
                 fig.add_trace(go.Choropleth(
                     locations=smap["state_abbr"], z=smap["pre_charity_coverage"], locationmode="USA-states",
-                    colorscale="RdYlGn", zmin=COVERAGE_RANGE[0], zmax=COVERAGE_RANGE[1], marker_line_color="white",
+                    colorscale=COVERAGE_SCALE, zmin=COVERAGE_RANGE[0], zmax=COVERAGE_RANGE[1], marker_line_color="white",
                     colorbar=dict(title="Coverage", tickformat=".0%"),
                     customdata=np.stack([smap["state_name"], smap["population"]], axis=-1),
                     hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{z:.1%}<br>Modelled population: %{customdata[1]:,.0f}<extra></extra>",
@@ -493,27 +516,34 @@ with tab_nat:
                 fig.add_trace(go.Scattergeo(
                     lon=cmap["lon"], lat=cmap["lat"], mode="markers",
                     marker=dict(size=np.clip(np.sqrt(cmap["population"]) / 60, 5, 26), color="rgba(40,40,40,0.55)", line=dict(width=1, color="white")),
-                    customdata=np.stack([cmap["city"], cmap["population_rank"], cmap["pre_charity_coverage"]], axis=-1),
-                    hovertemplate="<b>%{customdata[0]}</b> (#%{customdata[1]} by population)<br>Pre-charity coverage: %{customdata[2]:.1%}<extra></extra>",
-                    name="Major cities",
+                    customdata=np.stack([cmap[label_col], cmap["pre_charity_coverage"], cmap["population"]], axis=-1),
+                    hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{customdata[1]:.1%}<br>Population: %{customdata[2]:,.0f}<extra></extra>",
+                    name="Cities" if by_city else "Metro areas",
                 ))
                 fig.update_layout(geo=dict(scope="usa", projection_type="albers usa", showlakes=False), height=560,
                                   margin=dict(l=0, r=0, t=10, b=0), showlegend=False, clickmode="event+select")
-                ev = st.plotly_chart(fig, width="stretch", key="nat_map_nation", on_select="rerun", selection_mode="points")
+                ev = st.plotly_chart(fig, width="stretch", key=f"nat_map_nation_{'city' if by_city else 'msa'}", on_select="rerun", selection_mode="points")
                 for p in _points(ev):
                     cn, pi = p.get("curve_number"), p.get("point_index")
                     if cn == 0 and pi is not None:
                         go_state(sv.index[sv["abbr"] == smap.loc[pi, "state_abbr"]][0]); st.rerun()
                     if cn == 1 and pi is not None:
-                        c = cmap.loc[pi]; go_area("city", c["place_geoid"], c["state_fips"]); st.rerun()
+                        c = cmap.loc[pi]
+                        if by_city:
+                            go_area("city", c["place_geoid"], c["state_fips"]); st.rerun()
+                        else:
+                            go_area("msa", c["cbsa_code"], lead.get(c["cbsa_code"])); st.rerun()
                 names = ["— choose —"] + sorted(sv["name"])
                 pick = st.selectbox("…or choose a state", names, key="nat_state_pick")
                 if pick != "— choose —":
                     go_state(sv.index[sv["name"] == pick][0]); st.rerun()
             with right:
-                st.markdown("**Major cities (top 100 by population)**")
-                t = to_pct(rank_table(cm.dropna(subset=["pre_charity_coverage"]), rank_by, "city", ["state_abbr"]))
-                t = t.rename(columns={"city": "City", "state_abbr": "State"})
+                st.markdown("**Major cities (top 100 by population)**" if by_city else "**Metro areas**")
+                if by_city:
+                    t = to_pct(rank_table(cm.dropna(subset=["pre_charity_coverage"]), rank_by, "city", ["state_abbr"]))
+                    t = t.rename(columns={"city": "City", "state_abbr": "State"})
+                else:
+                    t = to_pct(rank_table(mm.dropna(subset=["pre_charity_coverage"]), rank_by, "msa_name")).rename(columns={"msa_name": "Metro area"})
                 st.dataframe(t, hide_index=True, width="stretch", height=560, column_config=RANK_CFG)
 
         # ── LEVEL 2: state ───────────────────────────────────────────────────
@@ -538,7 +568,7 @@ with tab_nat:
                     fig = go.Figure(go.Scattermap(
                         lon=items["lon"], lat=items["lat"], mode="markers",
                         marker=dict(size=np.clip(np.sqrt(items["population"]) / 40, 9, 40), color=items["pre_charity_coverage"],
-                                    colorscale="RdYlGn", cmin=COVERAGE_RANGE[0], cmax=COVERAGE_RANGE[1], opacity=0.85,
+                                    colorscale=COVERAGE_SCALE, cmin=COVERAGE_RANGE[0], cmax=COVERAGE_RANGE[1], opacity=0.85,
                                     colorbar=dict(title="Coverage", tickformat=".0%")),
                         customdata=np.stack([items[label_col], items["pre_charity_coverage"], items["population"]], axis=-1),
                         hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{customdata[1]:.1%}<br>Population: %{customdata[2]:,.0f}<extra></extra>",
@@ -581,7 +611,7 @@ with tab_nat:
                     fig = px.choropleth_map(
                         td, geojson=gj, locations="tract_geoid", featureidkey="properties.GEOID", color="pre_charity_coverage",
                         hover_name="tract_geoid", hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
-                        color_continuous_scale="RdYlGn", range_color=COVERAGE_RANGE, map_style="carto-positron",
+                        color_continuous_scale=COVERAGE_SCALE, range_color=COVERAGE_RANGE, map_style="carto-positron",
                         zoom=zoom, center=ctr, opacity=0.75, labels={"pre_charity_coverage": "Pre-charity coverage", "population": "Population"},
                     )
                     fig.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=600)
