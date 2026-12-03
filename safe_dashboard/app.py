@@ -1,51 +1,154 @@
+import gzip
 import json
 import os
 
+import numpy as np
 import pandas as pd
 import plotly.express as px
+import plotly.graph_objects as go
 import streamlit as st
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
+GEO_DIR = os.path.join(DATA_DIR, "geo")
 
 st.set_page_config(
-    page_title="SAFE – Cincinnati Food Security",
+    page_title="SAFE – Food Security",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-st.title("SAFE: Cincinnati Food Security Dashboard")
+st.title("SAFE: Food Security Dashboard")
+
+CINCINNATI_PLACE = "3915000"          # City of Cincinnati (place geoid)
+COVERAGE_RANGE = [0.5, 1.0]           # colour scale for pre-charity coverage (same as the original map)
+# Charitable contributions are shown only as the combined total of all organizations. Any column naming a provider or
+# agency is refused, so individual organizations can never be exposed by a data file or by the export button.
+FORBIDDEN_WORDS = ("freestore", "lasoupe", "la_soupe", "lastmile", "last_mile", "provider", "agency", "organization")
+
+
+def _blocked_columns(df: pd.DataFrame) -> list:
+    return [c for c in df.columns if any(w in str(c).lower() for w in FORBIDDEN_WORDS)]
+
 
 # ─── Data loading ──────────────────────────────────────────────────────────────
 
+def _read_csv(name: str, **kw):
+    path = os.path.join(DATA_DIR, name)
+    return pd.read_csv(path, **kw) if os.path.exists(path) else None
+
+
 @st.cache_data
-def load_df():
-    df = pd.read_csv(os.path.join(BASE_DIR, "data", "monthly_all_sources_21Jul2026.csv"))
+def load_neighborhoods():
+    df = _read_csv("neighborhoods_monthly.csv")
+    if df is None:
+        return None
+    bad = _blocked_columns(df)
+    if bad:
+        raise ValueError(f"neighborhoods_monthly.csv contains provider-level columns {bad}; refusing to load.")
     df["date"] = pd.to_datetime({"year": df["year"], "month": df["month"], "day": 1})
     df = df.sort_values(["date", "SNA_NAME"]).reset_index(drop=True)
     df["month_year"] = df["date"].dt.strftime("%b %Y")
     df["meal_gap"] = 1 - df["pre_charity_coverage"]
+    df["charity_data_available"] = df["charity_data_available"].astype(bool)
     return df
 
 
 @st.cache_data
 def load_geojson():
-    with open(os.path.join(BASE_DIR, "data", "shapefile", "cincinnati_sna.geojson")) as f:
+    with open(os.path.join(DATA_DIR, "shapefile", "cincinnati_sna.geojson")) as f:
         gj = json.load(f)
     for i, feat in enumerate(gj["features"]):
         feat["id"] = i
     return gj
 
 
-df = load_df()
+def _add_date(df):
+    if df is None:
+        return None
+    df["date"] = pd.to_datetime({"year": df["year"], "month": df["month"], "day": 1})
+    return df
+
+
+@st.cache_data
+def load_national():
+    """All national data files, or None for any that is missing."""
+    cities = _read_csv("cities_monthly.csv", dtype={"place_geoid": str, "state_fips": str})
+    msas = _read_csv("msas_monthly.csv", dtype={"cbsa_code": str})
+    states = _read_csv("states_monthly.csv", dtype={"state_fips": str})
+    tracts = _read_csv("tracts_latest.csv.gz", dtype={"tract_geoid": str, "state_fips": str, "cbsa_code": str})
+    city_tracts = _read_csv("city_tracts.csv", dtype={"place_geoid": str, "tract_geoid": str})
+    msa_states = _read_csv("msa_states.csv", dtype={"cbsa_code": str, "state_fips": str})
+    sv = _read_csv(os.path.join("geo", "states_view.csv"), dtype={"state_fips": str})
+    cxy = _read_csv(os.path.join("geo", "cities_xy.csv"), dtype={"place_geoid": str})
+    mxy = _read_csv(os.path.join("geo", "msas_xy.csv"), dtype={"cbsa_code": str})
+    meta = None
+    mp = os.path.join(DATA_DIR, "export_meta.json")
+    if os.path.exists(mp):
+        with open(mp) as f:
+            meta = json.load(f)
+    for d in (cities, msas, states):
+        _add_date(d)
+    for d in (cities, msas, states, tracts):
+        if d is not None and _blocked_columns(d):
+            raise ValueError(f"a national data file contains provider-level columns {_blocked_columns(d)}; refusing to load.")
+    return dict(cities=cities, msas=msas, states=states, tracts=tracts, city_tracts=city_tracts, msa_states=msa_states,
+                states_view=sv, cities_xy=cxy, msas_xy=mxy, meta=meta)
+
+
+@st.cache_data
+def load_tract_geometry(state_fips: str):
+    path = os.path.join(GEO_DIR, "tracts", f"{state_fips}.geojson.gz")
+    if not os.path.exists(path):
+        return None
+    with gzip.open(path, "rb") as f:
+        return json.loads(f.read().decode("utf-8"))
+
+
+def tract_geojson_for(tract_ids, state_fips_list):
+    """GeoJSON containing only the wanted tracts (from one or more state files)."""
+    wanted = set(tract_ids)
+    feats = []
+    for ss in state_fips_list:
+        gj = load_tract_geometry(ss)
+        if gj:
+            feats += [f for f in gj["features"] if f["properties"]["GEOID"] in wanted]
+    return {"type": "FeatureCollection", "features": feats}
+
+
+def view_for_geojson(gj):
+    """Centre and zoom that fit a GeoJSON's bounding box."""
+    xs, ys = [], []
+
+    def walk(c):
+        if c and isinstance(c[0], (int, float)):
+            xs.append(c[0]); ys.append(c[1])
+        else:
+            for k in c:
+                walk(k)
+    for f in gj["features"]:
+        walk(f["geometry"]["coordinates"])
+    if not xs:
+        return {"lat": 39.5, "lon": -98.35}, 3.2
+    dx, dy = max(max(xs) - min(xs), 0.02), max(max(ys) - min(ys), 0.02)
+    zoom = float(np.clip(min(np.log2(630 / dx), np.log2(380 / dy)) - 0.3, 4.0, 13.0))
+    return {"lat": (min(ys) + max(ys)) / 2, "lon": (min(xs) + max(xs)) / 2}, zoom
+
+
+nb = load_neighborhoods()
 geojson = load_geojson()
 
-month_year_order = (
-    df.drop_duplicates("date").sort_values("date")["month_year"].tolist()
-)
+if nb is None:
+    st.error("data/neighborhoods_monthly.csv is missing. Run notebook 91_dashboard_export and copy its files into the data/ folder.")
+    st.stop()
+
+month_year_order = nb.drop_duplicates("date").sort_values("date")["month_year"].tolist()
 
 # ─── Tabs ─────────────────────────────────────────────────────────────────────
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["📊 Trends", "🗺️ Coverage Map", "🥗 Food Resources", "📋 Provider Data Support", "🔭 Future Enhancements"])
+tab1, tab2, tab_nat, tab3, tab4, tab5 = st.tabs(
+    ["📊 Trends", "🗺️ Coverage Map", "🌎 National View", "🥗 Food Resources", "📋 Provider Data Support", "🔭 Future Enhancements"]
+)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  TAB 1 – Trends
@@ -57,62 +160,71 @@ with tab1:
 
     st.subheader("Meal Coverage by Source")
 
-    sna_list = sorted(df["SNA_NAME"].unique())
+    sna_list = sorted(nb["SNA_NAME"].unique())
 
-    COVERAGE_COLS = [
-        "meal_percent_income_covered",
-        "meal_percent_snap_covered",
-        "meal_percent_cps_covered",
-    ]
+    COVERAGE_COLS = ["income_pct", "snap_pct", "school_pct", "charity_pct"]
     LABEL_MAP = {
-        "meal_percent_income_covered": "Income",
-        "meal_percent_snap_covered": "SNAP",
-        "meal_percent_cps_covered": "CPS",
+        "income_pct": "Income",
+        "snap_pct": "SNAP",
+        "school_pct": "CPS",
+        "charity_pct": "Charitable (all organizations)",
     }
-    COLOR_MAP = {"Income": "#4C9BE8", "SNAP": "#F4A442", "CPS": "#5CB85C"}
+    COLOR_MAP = {"Income": "#4C9BE8", "SNAP": "#F4A442", "CPS": "#5CB85C", "Charitable (all organizations)": "#9B59B6"}
+
+    charity_months = (
+        nb[nb["charity_data_available"]].drop_duplicates("date").sort_values("date")["month_year"].tolist()
+    )
 
     col_filter, col_btn = st.columns([3, 1])
     with col_filter:
+        default_sel = ["Avondale", "East Price Hill", "Lower Price Hill", "West Price Hill", "Villages at Roll Hill"]
         selected = st.multiselect(
             "Select Neighborhood(s)",
             sna_list,
-            default=[
-                "Avondale",
-                "East Price Hill",
-                "Lower Price Hill",
-                "West Price Hill",
-                "Villages at Roll Hill",
-            ],
+            default=[s for s in default_sel if s in sna_list],
         )
     with col_btn:
         st.markdown("&nbsp;", unsafe_allow_html=True)
+        # Export: charitable contributions appear only as the combined total of all organizations
+        export_df = nb.drop(columns=["date", "month_year", "meal_gap", "gap_meals"], errors="ignore").rename(
+            columns={
+                "charity_meals": "charitable_meals_all_organizations",
+                "charity_pct": "charitable_pct_all_organizations",
+                "charity_data_available": "charitable_data_available",
+            }
+        )
+        export_df = export_df.drop(columns=_blocked_columns(export_df), errors="ignore")
         st.download_button(
             label="⬇️ Export Full Dataset",
-            data=df.drop(columns=["date"]).to_csv(index=False).encode("utf-8"),
+            data=export_df.to_csv(index=False).encode("utf-8"),
             file_name="safe_full_data.csv",
             mime="text/csv",
-            use_container_width=True,
+            width="stretch",
             type="primary",
         )
+        st.caption("Charitable contributions are exported only as the combined total of all organizations.")
 
-    cutoff = df["date"].max() - pd.DateOffset(months=23)
+    cutoff = nb["date"].max() - pd.DateOffset(months=23)
 
     if not selected:
         st.info("Select at least one neighborhood above to view charts.")
     else:
         n_cols = min(len(selected), 3)
         for row_start in range(0, len(selected), n_cols):
-            row_snas = selected[row_start : row_start + n_cols]
+            row_snas = selected[row_start: row_start + n_cols]
             cols = st.columns(len(row_snas))
             for col, sna in zip(cols, row_snas):
                 with col:
-                    df_sna = df[(df["SNA_NAME"] == sna) & (df["date"] >= cutoff)].copy()
+                    df_sna = nb[(nb["SNA_NAME"] == sna) & (nb["date"] >= cutoff)].copy()
                     df_bar = df_sna.melt(
                         id_vars=["month_year", "date"],
                         value_vars=COVERAGE_COLS,
                         var_name="Source",
                         value_name="Coverage",
                     ).assign(Source=lambda x: x["Source"].map(LABEL_MAP))
+                    # no charitable data for a month is "not reported", not zero: leave that bar out
+                    df_bar = df_bar.dropna(subset=["Coverage"])
+                    top = df_bar.groupby("month_year")["Coverage"].sum().max() if len(df_bar) else 1.0
                     fig_bar = px.bar(
                         df_bar,
                         x="month_year",
@@ -120,19 +232,30 @@ with tab1:
                         color="Source",
                         barmode="stack",
                         title=f"Meal Coverage – {sna}",
-                        labels={
-                            "month_year": "Month / Year",
-                            "Coverage": "% of Meals Covered",
-                        },
+                        labels={"month_year": "Month / Year", "Coverage": "% of Meals Covered"},
                         color_discrete_map=COLOR_MAP,
                         category_orders={
                             "month_year": month_year_order,
                             "Source": list(LABEL_MAP.values()),
                         },
                     )
+                    fig_bar.add_hline(y=1, line_dash="dot", line_color="gray", opacity=0.6)
                     fig_bar.update_xaxes(tickangle=45)
-                    fig_bar.update_layout(yaxis_tickformat=".0%", yaxis_range=[0, 1], height=450)
-                    st.plotly_chart(fig_bar, use_container_width=True)
+                    fig_bar.update_layout(
+                        yaxis_tickformat=".0%",
+                        yaxis_range=[0, max(1.0, float(top)) * 1.03],
+                        height=450,
+                        legend=dict(orientation="h", yanchor="top", y=-0.35, xanchor="left", x=0),
+                    )
+                    st.plotly_chart(fig_bar, width="stretch")
+
+        if charity_months:
+            st.caption(
+                "Charitable contributions combine all participating organizations and are shown only for months in which "
+                f"all providers reported ({charity_months[0]}" + (f" – {charity_months[-1]}" if len(charity_months) > 1 else "") +
+                "). Months without a charitable bar have no charitable data; that does not mean zero. "
+                "Coverage can exceed 100% where charitable meals are made available in a neighborhood."
+            )
 
     # ── Line chart: meal gap across all neighborhoods ─────────────────────────
 
@@ -142,7 +265,7 @@ with tab1:
         "Values above 0 indicate meals not yet covered by income, SNAP, or CPS."
     )
 
-    df_line = df[df["date"] >= cutoff]
+    df_line = nb[nb["date"] >= cutoff]
     fig_line = px.line(
         df_line[df_line["SNA_NAME"].isin(selected)] if selected else df_line,
         x="date",
@@ -162,58 +285,311 @@ with tab1:
         yaxis_tickformat=".0%",
         height=520,
     )
-    st.plotly_chart(fig_line, use_container_width=True)
+    st.plotly_chart(fig_line, width="stretch")
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  TAB 2 – Coverage Heat Map
+#  TAB 2 – Coverage Heat Map (neighborhoods or census tracts)
 # ══════════════════════════════════════════════════════════════════════════════
 
 with tab2:
-    latest_date = df["date"].max()
-    st.subheader(f"Pre-Charity Coverage by Neighborhood – {latest_date.strftime('%B %Y')}")
+    latest_date = nb["date"].max()
+    view = st.radio("Map level", ["Neighborhoods", "Census tracts"], horizontal=True, key="cov_view")
 
-    df_latest = df[df["date"] == latest_date][
-        ["SNA_NAME", "pre_charity_coverage"]
-    ].copy()
+    if view == "Neighborhoods":
+        st.subheader(f"Pre-Charity Coverage by Neighborhood – {latest_date.strftime('%B %Y')}")
 
-    # Detect the neighborhood name field from the GeoJSON properties
-    sample_props = geojson["features"][0]["properties"] if geojson["features"] else {}
-    sna_col_candidates = ["SNA_NAME", "SNA_Name", "NHOOD", "NAME", "SNA"]
-    sna_col = next((c for c in sna_col_candidates if c in sample_props), None)
+        df_latest = nb[nb["date"] == latest_date][["SNA_NAME", "pre_charity_coverage"]].copy()
 
-    if sna_col is None:
-        st.error(
-            f"Could not find a neighborhood name field in the GeoJSON. "
-            f"Available fields: {list(sample_props.keys())}"
+        # Detect the neighborhood name field from the GeoJSON properties
+        sample_props = geojson["features"][0]["properties"] if geojson["features"] else {}
+        sna_col_candidates = ["SNA_NAME", "SNA_Name", "NHOOD", "NAME", "SNA"]
+        sna_col = next((c for c in sna_col_candidates if c in sample_props), None)
+
+        if sna_col is None:
+            st.error(
+                f"Could not find a neighborhood name field in the GeoJSON. "
+                f"Available fields: {list(sample_props.keys())}"
+            )
+        else:
+            props_df = pd.DataFrame(
+                [{"_id": feat["id"], sna_col: feat["properties"][sna_col]} for feat in geojson["features"]]
+            )
+            merged = props_df.merge(df_latest, left_on=sna_col, right_on="SNA_NAME", how="left")
+
+            fig_map = px.choropleth_map(
+                merged,
+                geojson=geojson,
+                locations="_id",
+                featureidkey="id",
+                color="pre_charity_coverage",
+                hover_name=sna_col,
+                hover_data={"pre_charity_coverage": ":.1%", "_id": False},
+                color_continuous_scale="RdYlGn",
+                range_color=COVERAGE_RANGE,
+                map_style="carto-positron",
+                zoom=10.5,
+                center={"lat": 39.1031, "lon": -84.512},
+                opacity=0.75,
+                labels={"pre_charity_coverage": "Pre-Charity Coverage"},
+            )
+            fig_map.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=650)
+            st.plotly_chart(fig_map, width="stretch")
+
+    else:
+        nat = load_national()
+        tracts = nat["tracts"]
+        ctr = nat["city_tracts"]
+        gj_oh = load_tract_geometry("39")
+        if tracts is None or ctr is None or gj_oh is None:
+            st.info("Census-tract data is not loaded yet (needs data/tracts_latest.csv.gz, data/city_tracts.csv and data/geo/tracts/39.geojson.gz).")
+        else:
+            ids = ctr[(ctr["place_geoid"] == CINCINNATI_PLACE) & (ctr["share"] >= 0.5)]["tract_geoid"]
+            td = tracts[tracts["tract_geoid"].isin(ids)].dropna(subset=["pre_charity_coverage"]).copy()
+            meta = nat["meta"] or {}
+            tmonth = pd.Timestamp(year=meta.get("latest_year", latest_date.year), month=meta.get("latest_month", latest_date.month), day=1)
+            st.subheader(f"Pre-Charity Coverage by Census Tract – {tmonth.strftime('%B %Y')}")
+            st.caption("Tracts with at least half of their residents inside the City of Cincinnati.")
+            gj = tract_geojson_for(td["tract_geoid"], ["39"])
+            fig_t = px.choropleth_map(
+                td,
+                geojson=gj,
+                locations="tract_geoid",
+                featureidkey="properties.GEOID",
+                color="pre_charity_coverage",
+                hover_name="tract_geoid",
+                hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
+                color_continuous_scale="RdYlGn",
+                range_color=COVERAGE_RANGE,
+                map_style="carto-positron",
+                zoom=10.5,
+                center={"lat": 39.1031, "lon": -84.512},
+                opacity=0.75,
+                labels={"pre_charity_coverage": "Pre-Charity Coverage", "population": "Population"},
+            )
+            fig_t.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=650)
+            st.plotly_chart(fig_t, width="stretch")
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  TAB – National View (nation → state → city / metro area → census tracts)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def fmt_month(ts):
+    return pd.Timestamp(ts).strftime("%b %Y")
+
+
+def rank_table(df, rank_by, label_col, extra_cols=None):
+    """Ranking panel: worst-covered first (or largest meal gap first)."""
+    d = df.copy()
+    if rank_by == "Largest meal gap (meals)":
+        d = d.sort_values("gap_meals", ascending=False)
+    else:
+        d = d.sort_values("pre_charity_coverage", ascending=True)
+    d.insert(0, "Rank", range(1, len(d) + 1))
+    cols = ["Rank", label_col] + (extra_cols or []) + ["population", "pre_charity_coverage", "gap_meals"]
+    return d[cols].rename(columns={"population": "Population", "pre_charity_coverage": "Pre-charity coverage", "gap_meals": "Meals short"})
+
+
+RANK_CFG = {
+    "Pre-charity coverage": st.column_config.NumberColumn(format="%.1f%%", help="(income + SNAP + school meals) ÷ meals needed"),
+    "Population": st.column_config.NumberColumn(format="%d"),
+    "Meals short": st.column_config.NumberColumn(format="%d", help="Meals needed that income, SNAP and school meals do not cover (before charitable meals)"),
+}
+
+
+def to_pct(d):
+    d = d.copy()
+    d["Pre-charity coverage"] = d["Pre-charity coverage"] * 100
+    return d
+
+
+def go_state(fips):
+    st.session_state["nat_state"] = fips
+    st.session_state["nat_area"] = None
+
+
+def go_area(kind, key, fips=None):
+    if fips:
+        st.session_state["nat_state"] = fips
+    st.session_state["nat_area"] = (kind, key)
+
+
+def go_up():
+    if st.session_state.get("nat_area"):
+        st.session_state["nat_area"] = None
+    else:
+        st.session_state["nat_state"] = None
+
+
+def _points(ev):
+    try:
+        return list(ev.selection.points)
+    except Exception:
+        return []
+
+
+with tab_nat:
+    nat = load_national()
+    need = ["cities", "msas", "states", "tracts", "city_tracts", "msa_states", "states_view", "cities_xy", "msas_xy"]
+    missing = [k for k in need if nat.get(k) is None]
+    st.subheader("National View")
+    if missing:
+        st.info(
+            "The national data is not loaded yet. Run notebook 91_dashboard_export, copy its files into data/, then run build_geo.py. "
+            f"Missing: {', '.join(missing)}."
         )
     else:
-        # Build a DataFrame from the GeoJSON properties and merge coverage data
-        props_df = pd.DataFrame(
-            [{"_id": feat["id"], sna_col: feat["properties"][sna_col]}
-             for feat in geojson["features"]]
-        )
-        merged = props_df.merge(
-            df_latest, left_on=sna_col, right_on="SNA_NAME", how="left"
+        cities, msas, states, tracts = nat["cities"], nat["msas"], nat["states"], nat["tracts"]
+        sv = nat["states_view"].set_index("state_fips")
+        meta = nat["meta"] or {}
+        st.session_state.setdefault("nat_state", None)
+        st.session_state.setdefault("nat_area", None)
+
+        months = sorted(cities["date"].unique(), reverse=True)
+        mcol, rcol = st.columns([1, 2])
+        with mcol:
+            sel_month = st.selectbox("Month", months, format_func=fmt_month, key="nat_month")
+        with rcol:
+            rank_by = st.radio("Rank by", ["Pre-charity coverage", "Largest meal gap (meals)"], horizontal=True, key="nat_rank_by")
+        st.caption(
+            "Pre-charity coverage = (income + SNAP + school meals) ÷ meals needed, for the modelled metropolitan areas. "
+            "Charitable contributions are not included in the national view."
         )
 
-        fig_map = px.choropleth_map(
-            merged,
-            geojson=geojson,
-            locations="_id",
-            featureidkey="id",
-            color="pre_charity_coverage",
-            hover_name=sna_col,
-            hover_data={"pre_charity_coverage": ":.1%", "_id": False},
-            color_continuous_scale="RdYlGn",
-            range_color=[0.5, 1.0],
-            map_style="carto-positron",
-            zoom=10.5,
-            center={"lat": 39.1031, "lon": -84.512},
-            opacity=0.75,
-            labels={"pre_charity_coverage": "Pre-Charity Coverage"},
-        )
-        fig_map.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=650)
-        st.plotly_chart(fig_map, use_container_width=True)
+        cm = cities[cities["date"] == sel_month].merge(nat["cities_xy"], on="place_geoid", how="left")
+        mm = msas[msas["date"] == sel_month].merge(nat["msas_xy"], on="cbsa_code", how="left")
+        sm = states[states["date"] == sel_month]
+
+        state_fips, area = st.session_state["nat_state"], st.session_state["nat_area"]
+
+        # ── breadcrumb / navigation ───────────────────────────────────────────
+        crumbs = ["United States"]
+        if state_fips:
+            crumbs.append(sv.loc[state_fips, "name"])
+        if area:
+            crumbs.append(
+                cm[cm["place_geoid"] == area[1]]["city"].iloc[0] if area[0] == "city" and (cm["place_geoid"] == area[1]).any()
+                else (mm[mm["cbsa_code"] == area[1]]["msa_name"].iloc[0] if (mm["cbsa_code"] == area[1]).any() else str(area[1]))
+            )
+        nav1, nav2 = st.columns([1, 5])
+        with nav1:
+            st.button("← Back", on_click=go_up, disabled=state_fips is None, key="nat_back")
+        with nav2:
+            st.markdown("**" + "  ›  ".join(crumbs) + "**")
+
+        # ── LEVEL 1: nation ──────────────────────────────────────────────────
+        if state_fips is None:
+            left, right = st.columns([2, 1])
+            with left:
+                cmap = cm.dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
+                smap = sm.dropna(subset=["pre_charity_coverage"]).reset_index(drop=True)
+                fig = go.Figure()
+                fig.add_trace(go.Choropleth(
+                    locations=smap["state_abbr"], z=smap["pre_charity_coverage"], locationmode="USA-states",
+                    colorscale="RdYlGn", zmin=COVERAGE_RANGE[0], zmax=COVERAGE_RANGE[1], marker_line_color="white",
+                    colorbar=dict(title="Coverage", tickformat=".0%"),
+                    customdata=np.stack([smap["state_name"], smap["population"]], axis=-1),
+                    hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{z:.1%}<br>Modelled population: %{customdata[1]:,.0f}<extra></extra>",
+                ))
+                fig.add_trace(go.Scattergeo(
+                    lon=cmap["lon"], lat=cmap["lat"], mode="markers",
+                    marker=dict(size=np.clip(np.sqrt(cmap["population"]) / 60, 5, 26), color="rgba(40,40,40,0.55)", line=dict(width=1, color="white")),
+                    customdata=np.stack([cmap["city"], cmap["population_rank"], cmap["pre_charity_coverage"]], axis=-1),
+                    hovertemplate="<b>%{customdata[0]}</b> (#%{customdata[1]} by population)<br>Pre-charity coverage: %{customdata[2]:.1%}<extra></extra>",
+                    name="Major cities",
+                ))
+                fig.update_layout(geo=dict(scope="usa", projection_type="albers usa", showlakes=False), height=560,
+                                  margin=dict(l=0, r=0, t=10, b=0), showlegend=False, clickmode="event+select")
+                ev = st.plotly_chart(fig, width="stretch", key="nat_map_nation", on_select="rerun", selection_mode="points")
+                for p in _points(ev):
+                    cn, pi = p.get("curve_number"), p.get("point_index")
+                    if cn == 0 and pi is not None:
+                        go_state(sv.index[sv["abbr"] == smap.loc[pi, "state_abbr"]][0]); st.rerun()
+                    if cn == 1 and pi is not None:
+                        c = cmap.loc[pi]; go_area("city", c["place_geoid"], c["state_fips"]); st.rerun()
+                names = ["— choose —"] + sorted(sv["name"])
+                pick = st.selectbox("…or choose a state", names, key="nat_state_pick")
+                if pick != "— choose —":
+                    go_state(sv.index[sv["name"] == pick][0]); st.rerun()
+            with right:
+                st.markdown("**Major cities (top 100 by population)**")
+                t = to_pct(rank_table(cm.dropna(subset=["pre_charity_coverage"]), rank_by, "city", ["state_abbr"]))
+                t = t.rename(columns={"city": "City", "state_abbr": "State"})
+                st.dataframe(t, hide_index=True, width="stretch", height=560, column_config=RANK_CFG)
+
+        # ── LEVEL 2: state ───────────────────────────────────────────────────
+        elif area is None:
+            row = sv.loc[state_fips]
+            has_cities = bool((cm["state_fips"] == state_fips).any())      # states with no top-100 city open on metro areas
+            show = st.radio("Show", ["Cities (top 100)", "Metro areas"], index=0 if has_cities else 1, horizontal=True,
+                            key=f"nat_state_show_{state_fips}")
+            if show.startswith("Cities"):
+                items = cm[cm["state_fips"] == state_fips].dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
+                label_col, key_col = "city", "place_geoid"
+            else:
+                ms = nat["msa_states"]
+                in_state = ms[ms["state_fips"] == state_fips]["cbsa_code"]
+                items = mm[mm["cbsa_code"].isin(in_state)].dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
+                label_col, key_col = "msa_name", "cbsa_code"
+            left, right = st.columns([2, 1])
+            with left:
+                if items.empty:
+                    st.info("No areas to show for this selection in this state.")
+                else:
+                    fig = go.Figure(go.Scattermap(
+                        lon=items["lon"], lat=items["lat"], mode="markers",
+                        marker=dict(size=np.clip(np.sqrt(items["population"]) / 40, 9, 40), color=items["pre_charity_coverage"],
+                                    colorscale="RdYlGn", cmin=COVERAGE_RANGE[0], cmax=COVERAGE_RANGE[1], opacity=0.85,
+                                    colorbar=dict(title="Coverage", tickformat=".0%")),
+                        customdata=np.stack([items[label_col], items["pre_charity_coverage"], items["population"]], axis=-1),
+                        hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{customdata[1]:.1%}<br>Population: %{customdata[2]:,.0f}<extra></extra>",
+                    ))
+                    fig.update_layout(map=dict(style="carto-positron", center=dict(lat=row["lat"], lon=row["lon"]), zoom=float(row["zoom"])),
+                                      height=560, margin=dict(l=0, r=0, t=10, b=0), clickmode="event+select")
+                    ev = st.plotly_chart(fig, width="stretch", key=f"nat_map_state_{state_fips}_{show}", on_select="rerun", selection_mode="points")
+                    for p in _points(ev):
+                        if p.get("point_index") is not None:
+                            go_area("city" if key_col == "place_geoid" else "msa", items.loc[p["point_index"], key_col]); st.rerun()
+                    pick = st.selectbox("…or choose an area to see its census tracts", ["— choose —"] + items[label_col].tolist(), key=f"nat_area_pick_{state_fips}_{show}")
+                    if pick != "— choose —":
+                        go_area("city" if key_col == "place_geoid" else "msa", items.loc[items[label_col] == pick, key_col].iloc[0]); st.rerun()
+            with right:
+                st.markdown(f"**{row['name']} – {'cities' if label_col == 'city' else 'metro areas'}**")
+                if not items.empty:
+                    t = to_pct(rank_table(items, rank_by, label_col)).rename(columns={label_col: "Area"})
+                    st.dataframe(t, hide_index=True, width="stretch", height=560, column_config=RANK_CFG)
+
+        # ── LEVEL 3: city / metro area → census tracts ───────────────────────
+        else:
+            kind, key = area
+            if kind == "city":
+                ids = nat["city_tracts"][(nat["city_tracts"]["place_geoid"] == key) & (nat["city_tracts"]["share"] >= 0.5)]["tract_geoid"]
+                td = tracts[tracts["tract_geoid"].isin(ids)]
+                note = "Tracts with at least half of their residents inside the city."
+            else:
+                td = tracts[tracts["cbsa_code"] == key]
+                note = "All census tracts in the metropolitan area."
+            td = td.dropna(subset=["pre_charity_coverage"]).copy()
+            tmonth = pd.Timestamp(year=meta.get("latest_year", 2026), month=meta.get("latest_month", 1), day=1)
+            st.caption(f"{note}  Tract values are for the most recent month ({fmt_month(tmonth)}).")
+            left, right = st.columns([2, 1])
+            with left:
+                gj = tract_geojson_for(td["tract_geoid"], sorted(td["state_fips"].unique()))
+                if not gj["features"] or td.empty:
+                    st.info("Tract boundaries are not available for this area yet.")
+                else:
+                    ctr, zoom = view_for_geojson(gj)
+                    fig = px.choropleth_map(
+                        td, geojson=gj, locations="tract_geoid", featureidkey="properties.GEOID", color="pre_charity_coverage",
+                        hover_name="tract_geoid", hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
+                        color_continuous_scale="RdYlGn", range_color=COVERAGE_RANGE, map_style="carto-positron",
+                        zoom=zoom, center=ctr, opacity=0.75, labels={"pre_charity_coverage": "Pre-charity coverage", "population": "Population"},
+                    )
+                    fig.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=600)
+                    st.plotly_chart(fig, width="stretch", key=f"nat_tracts_{kind}_{key}")
+            with right:
+                st.markdown(f"**Census tracts ({len(td):,})**")
+                t = to_pct(rank_table(td, rank_by, "tract_geoid")).rename(columns={"tract_geoid": "Tract"})
+                st.dataframe(t, hide_index=True, width="stretch", height=600, column_config=RANK_CFG)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  TAB 3 – Food Resources Map
@@ -221,11 +597,11 @@ with tab2:
 
 with tab3:
     st.subheader("Food Resources in Greater Cincinnati")
-    st.components.v1.iframe(
-        src="https://uwgc211.org/embed/map?keyword=food-and-groceries&keyword=meals",
-        height=720,
-        scrolling=True,
-    )
+    _food_map = "https://uwgc211.org/embed/map?keyword=food-and-groceries&keyword=meals"
+    if hasattr(st, "iframe"):                       # newer Streamlit (st.components.v1.iframe is being removed)
+        st.iframe(_food_map, height=720)
+    else:
+        st.components.v1.iframe(src=_food_map, height=720, scrolling=True)
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  TAB 4 – Provider Data Support
@@ -252,7 +628,7 @@ with tab5:
     )
     st.markdown(
         """
-1. **National Meal Gap Data** – Monthly Pre-Charity Meal Gap data for all major cities in the United States.
+1. **National Meal Gap Data** – Monthly Pre-Charity Meal Gap data for all major cities in the United States is now available in the **National View** tab.
 2. **Provider Data Support** – We are piloting a process for organizations to submit their data in the app and kick off an automated process for yearly review of their data.
 
 Have ideas? Reach out to the SAFE team to get on the roadmap.
