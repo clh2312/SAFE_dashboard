@@ -27,10 +27,11 @@ COVERAGE_RANGE = [0.5, 1.0]           # colour scale for pre-charity coverage (s
 def _coverage_scale(lo=COVERAGE_RANGE[0], hi=COVERAGE_RANGE[1]):
     """Banded colour scale: below 90% reds, 90-95% yellows, 95-100% greens (deeper green nearer 100%)."""
     pos = lambda v: round((v - lo) / (hi - lo), 4)
+    eps = 0.0005   # hard band edges: stops may not share a position (the colour bar would blend across the band)
     return [
-        [0.0, "#7F0000"], [pos(0.67), "#F4978E"],        # reds: darkest at the low end
-        [pos(0.90), "#E6A800"], [pos(0.9), "#FFF59D"],  # yellows: golden at 90% to pale yellow at 95%
-        [pos(0.95), "#C8E6A0"], [1.0, "#00662E"],        # greens: light at 95% to deep green at 100%
+        [0.0, "#7F0000"], [pos(0.90) - eps, "#F4978E"],        # reds: darkest at the low end
+        [pos(0.90), "#E6A800"], [pos(0.95) - eps, "#FFF59D"],  # yellows: golden at 90% to pale yellow at 95%
+        [pos(0.95), "#C8E6A0"], [1.0, "#00662E"],              # greens: light at 95% to deep green at 100%
     ]
 
 
@@ -42,6 +43,21 @@ FORBIDDEN_WORDS = ("freestore", "lasoupe", "la_soupe", "lastmile", "last_mile", 
 
 def _blocked_columns(df: pd.DataFrame) -> list:
     return [c for c in df.columns if any(w in str(c).lower() for w in FORBIDDEN_WORDS)]
+
+
+def tract_charity_ready(df) -> bool:
+    """True when the tract file carries the aggregate charitable columns (re-run notebook 91 to add them)."""
+    return df is not None and {"charity_pct", "charity_meals", "charity_data_available"} <= set(df.columns)
+
+
+def with_post_charity(td: pd.DataFrame) -> pd.DataFrame:
+    """Adds post-charity coverage and gap. Tract gap nets charity inside the tract and is floored at 0 (same rule as the pipeline).
+    Tracts without complete charitable data are left blank, never treated as zero."""
+    d = td.copy()
+    avail = d["charity_data_available"].astype(str).str.lower().eq("true")
+    d["post_cov"] = (d["pre_charity_coverage"] + d["charity_pct"]).where(avail)
+    d["post_gap"] = (d["gap_meals"] - d["charity_meals"]).clip(lower=0).where(avail)
+    return d
 
 
 # ─── Data loading ──────────────────────────────────────────────────────────────
@@ -374,15 +390,19 @@ with tab2:
         gj_oh = load_tract_geometry("39")
         if tracts is None or ctr is None or gj_oh is None:
             st.info("Census-tract data is not loaded yet (needs data/tracts_latest.csv.gz, data/city_tracts.csv and data/geo/tracts/39.geojson.gz).")
-        elif post:
-            st.info("Post-charity coverage is available at the neighborhood level only. Charitable meals are not published by census tract, "
-                    "because a tract can contain a single organization. Switch the map level to Neighborhoods, or choose Pre-charity.")
+        elif post and not tract_charity_ready(tracts):
+            st.info("Charitable meals are not in the loaded census-tract file yet. Re-run notebook 91_dashboard_export, copy its files into data/, and redeploy.")
         else:
             ids = ctr[(ctr["place_geoid"] == CINCINNATI_PLACE) & (ctr["share"] >= 0.5)]["tract_geoid"]
             td = tracts[tracts["tract_geoid"].isin(ids)].dropna(subset=["pre_charity_coverage"]).copy()
+            if post:
+                td = with_post_charity(td)
+                td["cov"] = td["post_cov"]
+            else:
+                td["cov"] = td["pre_charity_coverage"]
             meta = nat["meta"] or {}
             tmonth = pd.Timestamp(year=meta.get("latest_year", latest_date.year), month=meta.get("latest_month", latest_date.month), day=1)
-            st.subheader(f"Pre-Charity Coverage by Census Tract – {tmonth.strftime('%B %Y')}")
+            st.subheader(f"{cov_label} by Census Tract – {tmonth.strftime('%B %Y')}")
             st.caption("Tracts with at least half of their residents inside the City of Cincinnati.")
             gj = tract_geojson_for(td["tract_geoid"], ["39"])
             fig_t = px.choropleth_map(
@@ -390,16 +410,16 @@ with tab2:
                 geojson=gj,
                 locations="tract_geoid",
                 featureidkey="properties.GEOID",
-                color="pre_charity_coverage",
+                color="cov",
                 hover_name="tract_geoid",
-                hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
+                hover_data={"cov": ":.1%", "pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
                 color_continuous_scale=COVERAGE_SCALE,
                 range_color=COVERAGE_RANGE,
                 map_style="carto-positron",
                 zoom=10.5,
                 center={"lat": 39.1031, "lon": -84.512},
                 opacity=0.75,
-                labels={"pre_charity_coverage": "Pre-Charity Coverage", "population": "Population"},
+                labels={"cov": cov_label, "pre_charity_coverage": "Pre-Charity Coverage", "population": "Population"},
             )
             fig_t.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=650)
             st.plotly_chart(fig_t, width="stretch")
@@ -426,6 +446,7 @@ def rank_table(df, rank_by, label_col, extra_cols=None):
 
 RANK_CFG = {
     "Pre-charity coverage": st.column_config.NumberColumn(format="%.1f%%", help="(income + SNAP + school meals) ÷ meals needed"),
+    "Post-charity coverage": st.column_config.NumberColumn(format="%.1f%%", help="(income + SNAP + school meals + charitable meals from all organizations) ÷ meals needed"),
     "Population": st.column_config.NumberColumn(format="%d"),
     "Meals short": st.column_config.NumberColumn(format="%d", help="Meals needed that income, SNAP and school meals do not cover (before charitable meals)"),
 }
@@ -435,6 +456,29 @@ def to_pct(d):
     d = d.copy()
     d["Pre-charity coverage"] = d["Pre-charity coverage"] * 100
     return d
+
+
+def month_note(sel_month, rank_by):
+    m = fmt_month(sel_month)
+    sort = "largest meal gap first" if rank_by.startswith("Largest") else "lowest coverage first"
+    st.caption(f"📅 Table values are for **{m}** (the month selected above), ranked {sort}. Change the month to update the map and table.")
+
+
+def export_pair(frame_month, frame_all, drop_cols, ids, label, fname, month_ts, key):
+    """Two CSV downloads: the selected month, and the full monthly history, for the areas currently shown."""
+    def clean(df):
+        d = df.drop(columns=[c for c in drop_cols if c in df.columns], errors="ignore")
+        d = d.drop(columns=_blocked_columns(d), errors="ignore")
+        return d
+    m = clean(frame_month)
+    a = clean(frame_all[frame_all[ids[0]].isin(ids[1])])
+    c1, c2 = st.columns(2)
+    with c1:
+        st.download_button(f"⬇️ Export {fmt_month(month_ts)}", data=m.to_csv(index=False).encode("utf-8"), file_name=f"{fname}_{pd.Timestamp(month_ts).strftime('%Y_%m')}.csv",
+                           mime="text/csv", width="stretch", key=f"{key}_m", type="primary", help=f"{label} for {fmt_month(month_ts)} only")
+    with c2:
+        st.download_button("⬇️ Export all months", data=a.to_csv(index=False).encode("utf-8"), file_name=f"{fname}_all_months.csv",
+                           mime="text/csv", width="stretch", key=f"{key}_a", help=f"{label}, every month in the dashboard")
 
 
 def go_state(fips):
@@ -526,16 +570,18 @@ with tab_nat:
                 cmap = pts.dropna(subset=["lat", "lon", "pre_charity_coverage"]).reset_index(drop=True)
                 smap = sm.dropna(subset=["pre_charity_coverage"]).reset_index(drop=True)
                 fig = go.Figure()
+                # states are a neutral backdrop (still clickable); the colour is on each city / metro bubble
                 fig.add_trace(go.Choropleth(
-                    locations=smap["state_abbr"], z=smap["pre_charity_coverage"], locationmode="USA-states",
-                    colorscale=COVERAGE_SCALE, zmin=COVERAGE_RANGE[0], zmax=COVERAGE_RANGE[1], marker_line_color="white",
-                    colorbar=dict(title="Coverage", tickformat=".0%"),
-                    customdata=np.stack([smap["state_name"], smap["population"]], axis=-1),
-                    hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{z:.1%}<br>Modelled population: %{customdata[1]:,.0f}<extra></extra>",
+                    locations=smap["state_abbr"], z=[0] * len(smap), locationmode="USA-states",
+                    colorscale=[[0, "#E9ECEF"], [1, "#E9ECEF"]], showscale=False, marker_line_color="white",
+                    customdata=np.stack([smap["state_name"]], axis=-1),
+                    hovertemplate="<b>%{customdata[0]}</b><br>Click to open this state<extra></extra>",
                 ))
                 fig.add_trace(go.Scattergeo(
                     lon=cmap["lon"], lat=cmap["lat"], mode="markers",
-                    marker=dict(size=np.clip(np.sqrt(cmap["population"]) / 60, 5, 26), color="rgba(40,40,40,0.55)", line=dict(width=1, color="white")),
+                    marker=dict(size=np.clip(np.sqrt(cmap["population"]) / 60, 6, 28), color=cmap["pre_charity_coverage"],
+                                colorscale=COVERAGE_SCALE, cmin=COVERAGE_RANGE[0], cmax=COVERAGE_RANGE[1], opacity=0.9,
+                                line=dict(width=1, color="white"), colorbar=dict(title="Coverage", tickformat=".0%")),
                     customdata=np.stack([cmap[label_col], cmap["pre_charity_coverage"], cmap["population"]], axis=-1),
                     hovertemplate="<b>%{customdata[0]}</b><br>Pre-charity coverage: %{customdata[1]:.1%}<br>Population: %{customdata[2]:,.0f}<extra></extra>",
                     name="Cities" if by_city else "Metro areas",
@@ -558,13 +604,20 @@ with tab_nat:
                 if pick != "— choose —":
                     go_state(sv.index[sv["name"] == pick][0]); st.rerun()
             with right:
-                st.markdown("**Major cities (top 100 by population)**" if by_city else "**Metro areas**")
+                st.markdown(f"**{'Major cities (top 100 by population)' if by_city else 'Metro areas'} — {fmt_month(sel_month)}**")
+                month_note(sel_month, rank_by)
                 if by_city:
                     t = to_pct(rank_table(cm.dropna(subset=["pre_charity_coverage"]), rank_by, "city", ["state_abbr"]))
                     t = t.rename(columns={"city": "City", "state_abbr": "State"})
                 else:
                     t = to_pct(rank_table(mm.dropna(subset=["pre_charity_coverage"]), rank_by, "msa_name")).rename(columns={"msa_name": "Metro area"})
-                st.dataframe(t, hide_index=True, width="stretch", height=560, column_config=RANK_CFG)
+                st.dataframe(t, hide_index=True, width="stretch", height=480, column_config=RANK_CFG)
+                if by_city:
+                    export_pair(cities[cities["date"] == sel_month], cities, ["date", "month_year"], ["place_geoid", set(cities["place_geoid"])],
+                                "Top-100 cities", "national_cities", sel_month, "nat_exp_city")
+                else:
+                    export_pair(msas[msas["date"] == sel_month], msas, ["date", "month_year"], ["cbsa_code", set(msas["cbsa_code"])],
+                                "Metro areas", "national_metros", sel_month, "nat_exp_msa")
 
         # ── LEVEL 2: state ───────────────────────────────────────────────────
         elif area is None:
@@ -603,10 +656,15 @@ with tab_nat:
                     if pick != "— choose —":
                         go_area("city" if key_col == "place_geoid" else "msa", items.loc[items[label_col] == pick, key_col].iloc[0]); st.rerun()
             with right:
-                st.markdown(f"**{row['name']} – {'cities' if label_col == 'city' else 'metro areas'}**")
+                st.markdown(f"**{row['name']} – {'cities' if label_col == 'city' else 'metro areas'} — {fmt_month(sel_month)}**")
+                month_note(sel_month, rank_by)
                 if not items.empty:
                     t = to_pct(rank_table(items, rank_by, label_col)).rename(columns={label_col: "Area"})
-                    st.dataframe(t, hide_index=True, width="stretch", height=560, column_config=RANK_CFG)
+                    st.dataframe(t, hide_index=True, width="stretch", height=480, column_config=RANK_CFG)
+                    src_all, idc = (cities, "place_geoid") if key_col == "place_geoid" else (msas, "cbsa_code")
+                    export_pair(src_all[(src_all["date"] == sel_month) & src_all[idc].isin(items[key_col])], src_all, ["date", "month_year"],
+                                [idc, set(items[key_col])], f"{row['name']} {'cities' if idc == 'place_geoid' else 'metro areas'}",
+                                f"{row['abbr']}_{'cities' if idc == 'place_geoid' else 'metros'}", sel_month, f"nat_exp_state_{state_fips}_{idc}")
 
         # ── LEVEL 3: city / metro area → census tracts ───────────────────────
         else:
@@ -620,7 +678,27 @@ with tab_nat:
                 note = "All census tracts in the metropolitan area."
             td = td.dropna(subset=["pre_charity_coverage"]).copy()
             tmonth = pd.Timestamp(year=meta.get("latest_year", 2026), month=meta.get("latest_month", 1), day=1)
+            has_ch = tract_charity_ready(td)
+            t_basis = (
+                st.radio("Coverage shown", ["Pre-charity", "Post-charity"], horizontal=True, key="nat_tract_basis",
+                         help="Post-charity adds the meals made available by charitable organizations (all organizations combined) located in each tract.")
+                if has_ch else "Pre-charity"
+            )
+            t_post = t_basis == "Post-charity"
+            t_label = "Post-charity coverage" if t_post else "Pre-charity coverage"
+            if t_post:
+                td = with_post_charity(td)
+                td["cov"] = td["post_cov"]
+                td["gap_shown"] = td["post_gap"]
+            else:
+                td["cov"] = td["pre_charity_coverage"]
+                td["gap_shown"] = td["gap_meals"]
             st.caption(f"{note}  Tract values are for the most recent month ({fmt_month(tmonth)}).")
+            if t_post:
+                st.caption("Post-charity coverage = (income + SNAP + school meals + charitable meals from all organizations) ÷ meals needed; it can exceed 100% "
+                           "(the colour scale tops out at 100%). Tracts without charitable data are left blank.")
+            elif not has_ch:
+                st.caption("Charitable meals are not in the loaded tract file yet (re-run notebook 91_dashboard_export), so only pre-charity coverage is shown.")
             left, right = st.columns([2, 1])
             with left:
                 gj = tract_geojson_for(td["tract_geoid"], sorted(td["state_fips"].unique()))
@@ -629,17 +707,52 @@ with tab_nat:
                 else:
                     ctr, zoom = view_for_geojson(gj)
                     fig = px.choropleth_map(
-                        td, geojson=gj, locations="tract_geoid", featureidkey="properties.GEOID", color="pre_charity_coverage",
-                        hover_name="tract_geoid", hover_data={"pre_charity_coverage": ":.1%", "population": ":,.0f", "tract_geoid": False},
+                        td, geojson=gj, locations="tract_geoid", featureidkey="properties.GEOID", color="cov",
+                        hover_name="tract_geoid", hover_data={"cov": ":.1%", "population": ":,.0f", "tract_geoid": False},
                         color_continuous_scale=COVERAGE_SCALE, range_color=COVERAGE_RANGE, map_style="carto-positron",
-                        zoom=zoom, center=ctr, opacity=0.75, labels={"pre_charity_coverage": "Pre-charity coverage", "population": "Population"},
+                        zoom=zoom, center=ctr, opacity=0.75, labels={"cov": t_label, "population": "Population"},
                     )
                     fig.update_layout(margin={"r": 0, "t": 10, "l": 0, "b": 0}, height=600)
                     st.plotly_chart(fig, width="stretch", key=f"nat_tracts_{kind}_{key}")
             with right:
-                st.markdown(f"**Census tracts ({len(td):,})**")
-                t = to_pct(rank_table(td, rank_by, "tract_geoid")).rename(columns={"tract_geoid": "Tract"})
-                st.dataframe(t, hide_index=True, width="stretch", height=600, column_config=RANK_CFG)
+                st.markdown(f"**Census tracts ({len(td):,}) — {fmt_month(tmonth)}**")
+                st.caption(f"📅 Tract values are for **{fmt_month(tmonth)}**, the most recent month in the data (the month selector above does not apply at tract level).")
+                rk = td.copy()
+                rk["pre_charity_coverage"], rk["gap_meals"] = rk["cov"], rk["gap_shown"]
+                if t_post:
+                    rk = rk.dropna(subset=["pre_charity_coverage"])
+                t = to_pct(rank_table(rk, rank_by, "tract_geoid")).rename(columns={"tract_geoid": "Tract"})
+                if t_post:
+                    t = t.rename(columns={"Pre-charity coverage": "Post-charity coverage"})
+                st.dataframe(t, hide_index=True, width="stretch", height=520, column_config=RANK_CFG)
+
+                # ── export: tract-level output for the selected city / metro area (charity = all organizations combined) ──
+                if kind == "city":
+                    names_ = cm.loc[cm["place_geoid"] == key, "city"]
+                else:
+                    names_ = mm.loc[mm["cbsa_code"] == key, "msa_name"]
+                area_name = str(names_.iloc[0]) if len(names_) else str(key)
+                exp = td.copy()
+                exp["month"] = tmonth.strftime("%Y-%m")
+                exp["area"] = area_name
+                keep = ["area", "month", "tract_geoid", "state_fips", "cbsa_code", "population", "meals_needed", "income_pct", "snap_pct", "school_pct",
+                        "pre_charity_coverage", "gap_meals"]
+                if has_ch:
+                    keep += ["charity_data_available", "charity_meals", "charity_pct"]
+                exp = exp[[c for c in keep if c in exp.columns]]
+                exp = exp.drop(columns=_blocked_columns(exp), errors="ignore")      # guard runs BEFORE the friendly renames
+                exp = exp.rename(columns={"charity_data_available": "charitable_data_available",
+                                          "charity_meals": "charitable_meals_all_organizations",
+                                          "charity_pct": "charitable_pct_all_organizations"})
+                if has_ch:
+                    full = with_post_charity(td)
+                    exp["post_charity_coverage"] = full["post_cov"].round(4).values
+                    exp["post_charity_meal_gap"] = full["post_gap"].round(0).values
+                safe_name = "".join(ch if ch.isalnum() else "_" for ch in area_name)[:60]
+                st.download_button("⬇️ Export tract-level data (CSV)", data=exp.to_csv(index=False).encode("utf-8"),
+                                   file_name=f"tracts_{safe_name}_{tmonth.strftime('%Y_%m')}.csv", mime="text/csv", width="stretch",
+                                   key=f"nat_tract_export_{kind}_{key}", type="primary")
+                st.caption("Charitable meals are included only as the combined total of all organizations.")
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  TAB 3 – Food Resources Map
